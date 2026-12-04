@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.17.0] - 2026-12-04
+
+### Changed
+
+* Much faster vault reads: `rbw list`, `search`, `get`, `attachment list`, and the MCP `vault_search` / `vault_get` tools now decrypt the whole vault in a single `rbw-agent` round trip (new `DecryptMany` agent action, ported from doy/rbw#359). On a 970-entry vault, `rbw get` drops from ~360 ms to ~16 ms and MCP search from ~340 ms to ~8 ms.
+* After upgrading, the first command stops the running older agent (protocol version mismatch); unlock again to continue.
+
 ## [1.16.1] - 2026-11-26
 
 ### Fixed
