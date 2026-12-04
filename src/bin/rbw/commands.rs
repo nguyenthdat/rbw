@@ -3072,11 +3072,11 @@ fn decrypt_attachments(
                 id: attachment.id.clone(),
                 file_name: decryptor
                     .decrypt(
-                    &attachment.file_name,
-                    entry.key.as_deref(),
-                    entry.org_id.as_deref(),
-                )
-                .context("failed to decrypt attachment filename")?,
+                        &attachment.file_name,
+                        entry.key.as_deref(),
+                        entry.org_id.as_deref(),
+                    )
+                    .context("failed to decrypt attachment filename")?,
                 size: attachment.size.clone(),
             })
         })
@@ -4431,8 +4431,7 @@ fn decrypt_list_cipher(
 ) -> anyhow::Result<DecryptedListCipher> {
     let id = entry.id.clone();
     let name = if fields.contains(&ListField::Name) {
-        Some(crate::actions::decrypt(
-            account,
+        Some(decryptor.decrypt(
             &entry.name,
             entry.key.as_deref(),
             entry.org_id.as_deref(),
@@ -4460,9 +4459,7 @@ fn decrypt_list_cipher(
         entry
             .folder
             .as_ref()
-            .map(|folder| {
-                crate::actions::decrypt(account, folder, None, None)
-            })
+            .map(|folder| decryptor.decrypt(folder, None, None))
             .transpose()?
     } else {
         None
@@ -4513,8 +4510,7 @@ fn decrypt_search_cipher(
     decryptor: &dyn EntryDecryptor,
 ) -> anyhow::Result<DecryptedSearchCipher> {
     let id = entry.id.clone();
-    let name = crate::actions::decrypt(
-        account,
+    let name = decryptor.decrypt(
         &entry.name,
         entry.key.as_deref(),
         entry.org_id.as_deref(),
@@ -4540,8 +4536,7 @@ fn decrypt_search_cipher(
         .notes
         .as_ref()
         .map(|notes| {
-            crate::actions::decrypt(
-                account,
+            decryptor.decrypt(
                 notes,
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
@@ -4575,8 +4570,7 @@ fn decrypt_search_cipher(
             }
         })
         .map(|value| {
-            crate::actions::decrypt(
-                account,
+            decryptor.decrypt(
                 value,
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
@@ -4638,8 +4632,7 @@ fn decrypt_cipher(
                     .name
                     .as_ref()
                     .map(|name| {
-                        crate::actions::decrypt(
-                            account,
+                        decryptor.decrypt(
                             name,
                             entry.key.as_deref(),
                             entry.org_id.as_deref(),
@@ -4650,8 +4643,7 @@ fn decrypt_cipher(
                     .value
                     .as_ref()
                     .map(|value| {
-                        crate::actions::decrypt(
-                            account,
+                        decryptor.decrypt(
                             value,
                             entry.key.as_deref(),
                             entry.org_id.as_deref(),
@@ -4666,8 +4658,7 @@ fn decrypt_cipher(
         .notes
         .as_ref()
         .map(|notes| {
-            crate::actions::decrypt(
-                account,
+            decryptor.decrypt(
                 notes,
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
@@ -4687,8 +4678,7 @@ fn decrypt_cipher(
         .map(|history_entry| {
             Ok(DecryptedHistoryEntry {
                 last_used_date: history_entry.last_used_date.clone(),
-                password: crate::actions::decrypt(
-                    account,
+                password: decryptor.decrypt(
                     &history_entry.password,
                     entry.key.as_deref(),
                     entry.org_id.as_deref(),
@@ -4967,8 +4957,7 @@ fn decrypt_cipher(
     Ok(DecryptedCipher {
         id: entry.id.clone(),
         folder,
-        name: crate::actions::decrypt(
-            account,
+        name: decryptor.decrypt(
             &entry.name,
             entry.key.as_deref(),
             entry.org_id.as_deref(),
@@ -5763,30 +5752,43 @@ pub mod mcp_ops {
         let folder = folder.map(str::trim).filter(|f| !f.is_empty());
         let limit = limit.clamp(1, 200);
 
-        let mut summaries = Vec::new();
-        for entry in &db.entries {
-            let kind = EntryKind::from_entry_data(&entry.data);
-            if let Some(want_kind) = entry_type
-                && kind != want_kind
-            {
-                continue;
-            }
-
-            let has_totp = matches!(
-                &entry.data,
-                rbw::db::EntryData::Login { totp: Some(_), .. }
-            );
-            let attachment_count = entry.attachments.len();
-            let reprompt = entry.master_password_reprompt();
-
-            if let Some(q) = query {
-                let decrypted =
-                    decrypt_search_cipher(ctx.account_ref(), entry)?;
-                if let Some(want_folder) = folder
-                    && !decrypted
-                        .folder
-                        .as_deref()
+        // the type filter only looks at entry structure, so it can run
+        // before decrypting; every other filter needs decrypted values, so
+        // the whole vault is decrypted in one batch and filtered afterwards
+        let kind_matches = |entry: &rbw::db::Entry| {
+            entry_type.is_none_or(|want_kind| {
+                EntryKind::from_entry_data(&entry.data) == want_kind
+            })
+        };
+        let passes_filters =
+            |entry_folder: Option<&str>,
+             uris: &[(String, Option<rbw::api::UriMatchType>)]| {
+                folder.is_none_or(|want_folder| {
+                    entry_folder
                         .is_some_and(|f| f.eq_ignore_ascii_case(want_folder))
+                }) && parsed_url.as_ref().is_none_or(|target_url| {
+                    uris.iter().any(|(uri, match_type)| {
+                        matches_url(uri, *match_type, target_url)
+                    })
+                })
+            };
+
+        let mut summaries = Vec::new();
+        if let Some(q) = query {
+            let decrypted =
+                batch_decrypt(ctx.account_ref(), &db.entries, |entry, d| {
+                    kind_matches(entry)
+                        .then(|| decrypt_search_cipher(entry, d))
+                        .transpose()
+                })?;
+            for (entry, decrypted) in db.entries.iter().zip(decrypted) {
+                let Some(decrypted) = decrypted else {
+                    continue;
+                };
+                if !passes_filters(
+                    decrypted.folder.as_deref(),
+                    &decrypted.uris,
+                ) || !decrypted.search_match(q, None)
                 {
                     continue;
                 }
@@ -6069,8 +6071,8 @@ pub mod mcp_ops {
             _ => (None, Vec::new(), false),
         };
         let available_fields =
-            available_fields_from_raw_entry(ctx.account_ref(), &entry)?;
-        let attachments = decrypt_attachments(ctx.account_ref(), &entry)?
+            available_fields_from_raw_entry(entry, decryptor)?;
+        let attachments = decrypt_attachments(entry, decryptor)?
             .into_iter()
             .map(|a| AttachmentSummary {
                 id: a.id,
