@@ -298,3 +298,41 @@ jobs:
             fi
             gh "${ARGS[@]}"
           fi
+
+      # HOMEBREW_TAP_DEPLOY_KEY: private half of a write deploy key on bitbytelabio/homebrew-tap; without it the release warns and skips.
+      - name: Bump the Homebrew formula
+        if: needs.prepare.outputs.prerelease == 'false' && needs.prepare.outputs.draft == 'false'
+        env:
+          HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HOMEBREW_TAP_DEPLOY_KEY}" ]; then
+            echo "::warning::HOMEBREW_TAP_DEPLOY_KEY is not set; the Homebrew formula was not bumped"
+            exit 0
+          fi
+          sha() { cut -d' ' -f1 "dist/$1.sha256"; }
+          mac_arm=$(sha rbw-aarch64-apple-darwin.tar.gz)
+          mac_x86=$(sha rbw-x86_64-apple-darwin.tar.gz)
+          linux_arm=$(sha rbw-aarch64-unknown-linux-musl.tar.gz)
+          linux_x86=$(sha rbw-x86_64-unknown-linux-musl.tar.gz)
+          ssh_dir="${RUNNER_TEMP}/tap-ssh"
+          mkdir -m 700 "${ssh_dir}"
+          (umask 077; printf '%s\n' "${HOMEBREW_TAP_DEPLOY_KEY}" > "${ssh_dir}/key")
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "${ssh_dir}/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i ${ssh_dir}/key -o IdentitiesOnly=yes -o UserKnownHostsFile=${ssh_dir}/known_hosts -o StrictHostKeyChecking=yes"
+          git clone --depth 1 git@github.com:bitbytelabio/homebrew-tap.git "${RUNNER_TEMP}/tap"
+          mkdir -p "${RUNNER_TEMP}/tap/Formula"
+          .github/scripts/render-homebrew-formula.sh "${VERSION}" "${mac_arm}" "${mac_x86}" "${linux_arm}" "${linux_x86}" > "${RUNNER_TEMP}/tap/Formula/rbw.rb"
+          cd "${RUNNER_TEMP}/tap"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/rbw.rb
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "rbw ${VERSION}"
+          for _ in 1 2 3; do
+            git push origin HEAD:main && exit 0
+            git pull --rebase origin main
+          done
+          echo "::error::could not push the Homebrew formula bump"
+          exit 1

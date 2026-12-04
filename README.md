@@ -45,6 +45,7 @@ Unlike the official stateless Bitwarden CLI (which requires manually unlocking a
 ```sh
 # 1. Install prebuilt rbw + rbw-agent (macOS & Linux)
 curl -LsSf https://github.com/nguyenthdat/rbw/releases/latest/download/install.sh | sh
+# or: brew install bitbytelabio/tap/rbw
 
 # 2. Configure an account (interactive wizard for bitwarden.com, bitwarden.eu, or self-hosted)
 rbw account add
@@ -61,6 +62,16 @@ rbw self update
 > **Official Bitwarden server (`bitwarden.com`) users:** Bitwarden Cloud may flag initial CLI password logins as bot traffic (see [bitwarden/cli#383](https://github.com/bitwarden/cli/issues/383)). Run `rbw register` once per device using your [personal API key](https://bitwarden.com/help/article/personal-api-key/) before regular logins.
 
 ## Installation
+
+### Homebrew (macOS & Linux)
+
+Install prebuilt `rbw`, `rbw-agent` and shell completions from the [bitbytelabio tap](https://github.com/bitbytelabio/homebrew-tap):
+
+```sh
+brew install bitbytelabio/tap/rbw
+```
+
+Upgrade with `brew upgrade rbw` (`rbw self update` refuses Homebrew installs). homebrew-core's `rbw` is upstream `doy/rbw` without this fork's features: run `brew uninstall rbw` first if it is installed, and always use the full `bitbytelabio/tap/rbw` name.
 
 ### Standalone Installer (macOS & Linux)
 
@@ -115,7 +126,7 @@ Upstream [`doy/rbw`](https://github.com/doy/rbw) is also packaged in system repo
 | Arch Linux | `pacman -S rbw` ([extra](https://archlinux.org/packages/extra/x86_64/rbw/)) or `rbw-git` (AUR) |
 | Debian / Ubuntu | `sudo apt install rbw` (testing/forky) or `.deb` from [releases](https://github.com/nguyenthdat/rbw/releases) |
 | Fedora / EPEL 9 | `sudo dnf install rbw` |
-| Homebrew | `brew install rbw` |
+| Homebrew | `brew install rbw` (homebrew-core, upstream) |
 | Nix | `nix-shell -p rbw` |
 | Alpine | `apk add rbw` |
 
