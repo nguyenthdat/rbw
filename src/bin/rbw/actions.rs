@@ -218,6 +218,46 @@ pub fn decrypt(
     }
 }
 
+// decrypt a batch of cipherstrings with a single agent round trip; each
+// item succeeds or fails individually, and the results are in item order
+pub fn decrypt_many(
+    account: Option<&str>,
+    items: Vec<rbw::protocol::DecryptItem>,
+) -> anyhow::Result<Vec<Result<String, String>>> {
+    if items.is_empty() {
+        return Ok(vec![]);
+    }
+    let requested = items.len();
+    let mut sock = connect()?;
+    sock.send(&rbw::protocol::Request::new_for_account(
+        get_environment(),
+        account.map(std::string::ToString::to_string),
+        rbw::protocol::Action::DecryptMany { items },
+    ))?;
+
+    let res = recv_final(&mut sock)?;
+    match res {
+        // callers pair results with items by position, so a short or long
+        // reply would misattribute or silently drop plaintexts
+        rbw::protocol::Response::DecryptMany { plaintexts }
+            if plaintexts.len() == requested =>
+        {
+            Ok(plaintexts)
+        }
+        rbw::protocol::Response::DecryptMany { plaintexts } => {
+            Err(anyhow::anyhow!(
+                "agent returned {} decryption results for {requested} \
+                 requests",
+                plaintexts.len()
+            ))
+        }
+        rbw::protocol::Response::Error { error } => {
+            Err(anyhow::anyhow!("failed to decrypt: {error}"))
+        }
+        _ => Err(anyhow::anyhow!("unexpected message: {res:?}")),
+    }
+}
+
 pub fn download_attachment(
     account: Option<&str>,
     entry_id: &str,

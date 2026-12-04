@@ -1983,6 +1983,38 @@ pub async fn decrypt(
     Ok(key)
 }
 
+pub async fn decrypt_many(
+    sock: &mut crate::sock::Sock,
+    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    account: Option<&str>,
+    environment: &rbw::protocol::Environment,
+    items: &[rbw::protocol::DecryptItem],
+) -> anyhow::Result<rbw::config::AccountKey> {
+    let (config, key) = load_account_config(account).await?;
+    let mut plaintexts = Vec::with_capacity(items.len());
+    // sequential per-item calls keep reprompt behavior identical to
+    // individual Decrypt requests
+    for item in items {
+        plaintexts.push(
+            decrypt_cipher(
+                state.clone(),
+                &config,
+                &key,
+                environment,
+                &item.cipherstring,
+                item.entry_key.as_deref(),
+                item.org_id.as_deref(),
+            )
+            .await
+            .map_err(|e| format!("{e:#}")),
+        );
+    }
+    sock.send(&rbw::protocol::Response::DecryptMany { plaintexts })
+        .await?;
+
+    Ok(key)
+}
+
 pub async fn encrypt(
     sock: &mut crate::sock::Sock,
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,

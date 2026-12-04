@@ -2725,11 +2725,10 @@ pub fn list(
     unlock_ctx(&ctx)?;
 
     let db = load_db(&ctx.config)?;
-    let mut entries: Vec<DecryptedListCipher> = db
-        .entries
-        .iter()
-        .map(|entry| decrypt_list_cipher(ctx.account_ref(), entry, &fields))
-        .collect::<anyhow::Result<_>>()?;
+    let mut entries: Vec<DecryptedListCipher> =
+        batch_decrypt(ctx.account_ref(), &db.entries, |entry, decryptor| {
+            decrypt_list_cipher(entry, &fields, decryptor)
+        })?;
     entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
 
     print_entry_list(&entries, &fields, raw)?;
@@ -2822,7 +2821,8 @@ pub fn attachment_list(
         ignore_case,
     )
     .with_context(|| format!("couldn't find entry for '{desc}'"))?;
-    let attachments = decrypt_attachments(ctx.account_ref(), &entry)?;
+    let attachments =
+        batch_decrypt_entry(ctx.account_ref(), &entry, decrypt_attachments)?;
 
     if raw {
         serde_json::to_writer_pretty(std::io::stdout(), &attachments)
@@ -3000,7 +3000,8 @@ fn resolve_attachment_id(
         }
         return Ok(selected.id.clone());
     }
-    let attachments = decrypt_attachments(account, entry)?;
+    let attachments =
+        batch_decrypt_entry(account, entry, decrypt_attachments)?;
     Ok(select_attachment(&attachments, selector)?.id.clone())
 }
 
@@ -3051,22 +3052,17 @@ fn find_attachment_entry(
         }
         needle = Needle::Name(name.clone());
     }
-    let entries = db
-        .entries
-        .iter()
-        .map(|entry| {
-            decrypt_search_cipher(account, entry)
-                .map(|search| (entry.clone(), search))
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
+    let decrypted =
+        batch_decrypt(account, &db.entries, decrypt_search_cipher)?;
+    let entries: Vec<_> = db.entries.iter().cloned().zip(decrypted).collect();
     let (entry, _) =
         find_entry_raw(&entries, &needle, username, folder, ignore_case)?;
     Ok(entry)
 }
 
 fn decrypt_attachments(
-    account: Option<&str>,
     entry: &rbw::db::Entry,
+    decryptor: &dyn EntryDecryptor,
 ) -> anyhow::Result<Vec<DecryptedAttachment>> {
     entry
         .attachments
@@ -3074,8 +3070,8 @@ fn decrypt_attachments(
         .map(|attachment| {
             Ok(DecryptedAttachment {
                 id: attachment.id.clone(),
-                file_name: crate::actions::decrypt(
-                    account,
+                file_name: decryptor
+                    .decrypt(
                     &attachment.file_name,
                     entry.key.as_deref(),
                     entry.org_id.as_deref(),
@@ -3276,17 +3272,12 @@ pub fn search(
 
     let db = load_db(&ctx.config)?;
 
-    let mut entries: Vec<DecryptedListCipher> = db
-        .entries
-        .iter()
-        .map(|entry| decrypt_search_cipher(ctx.account_ref(), entry))
-        .filter(|entry| {
-            entry
-                .as_ref()
-                .map_or(true, |entry| entry.search_match(term, folder))
-        })
-        .map(|entry| entry.map(std::convert::Into::into))
-        .collect::<Result<_, anyhow::Error>>()?;
+    let mut entries: Vec<DecryptedListCipher> =
+        batch_decrypt(ctx.account_ref(), &db.entries, decrypt_search_cipher)?
+            .into_iter()
+            .filter(|entry| entry.search_match(term, folder))
+            .map(std::convert::Into::into)
+            .collect();
     entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
 
     print_entry_list(&entries, &fields, raw)?;
@@ -3431,21 +3422,7 @@ pub fn add(
             save_db(&ctx.config, &db)?;
         }
 
-        let folders: Vec<(String, String)> = folders
-            .iter()
-            .cloned()
-            .map(|(id, name)| {
-                Ok((
-                    id,
-                    crate::actions::decrypt(
-                        ctx.account_ref(),
-                        &name,
-                        None,
-                        None,
-                    )?,
-                ))
-            })
-            .collect::<anyhow::Result<_>>()?;
+        let folders = decrypt_folder_names(ctx.account_ref(), folders)?;
 
         for (id, name) in folders {
             if name == folder_name {
@@ -3547,21 +3524,7 @@ pub fn generate(
                 save_db(&ctx.config, &db)?;
             }
 
-            let folders: Vec<(String, String)> = folders
-                .iter()
-                .cloned()
-                .map(|(id, name)| {
-                    Ok((
-                        id,
-                        crate::actions::decrypt(
-                            ctx.account_ref(),
-                            &name,
-                            None,
-                            None,
-                        )?,
-                    ))
-                })
-                .collect::<anyhow::Result<_>>()?;
+            let folders = decrypt_folder_names(ctx.account_ref(), folders)?;
 
             for (id, name) in folders {
                 if name == folder_name {
@@ -4222,24 +4185,21 @@ fn find_entry(
             if uuid::Uuid::parse_str(&cipher.id) == Ok(uuid) {
                 return Ok((
                     cipher.clone(),
-                    decrypt_cipher(account, cipher)?,
+                    batch_decrypt_entry(account, cipher, decrypt_cipher)?,
                 ));
             }
         }
         needle = Needle::Name(s);
     }
 
-    let ciphers: Vec<(rbw::db::Entry, DecryptedSearchCipher)> = db
-        .entries
-        .iter()
-        .map(|entry| {
-            decrypt_search_cipher(account, entry)
-                .map(|decrypted| (entry.clone(), decrypted))
-        })
-        .collect::<anyhow::Result<_>>()?;
+    let decrypted =
+        batch_decrypt(account, &db.entries, decrypt_search_cipher)?;
+    let ciphers: Vec<(rbw::db::Entry, DecryptedSearchCipher)> =
+        db.entries.iter().cloned().zip(decrypted).collect();
     let (entry, _) =
         find_entry_raw(&ciphers, &needle, username, folder, ignore_case)?;
-    let decrypted_entry = decrypt_cipher(account, &entry)?;
+    let decrypted_entry =
+        batch_decrypt_entry(account, &entry, decrypt_cipher)?;
     Ok((entry, decrypted_entry))
 }
 
@@ -4306,18 +4266,154 @@ fn find_entry_raw(
     }
 }
 
-fn decrypt_field(
+// decrypting an entry takes one agent round trip per field, which adds up
+// fast when looking at the whole vault (e.g. finding an entry by name). to
+// batch these into a single round trip, the per-entry decryption functions
+// go through an EntryDecryptor: a recording pass first collects every
+// cipherstring they want (their control flow only depends on the entry
+// structure, never on decrypted values, so this is exact), then the whole
+// batch is decrypted with one agent request, and a replay pass hands the
+// results back out in the same order.
+trait EntryDecryptor {
+    fn decrypt(
+        &self,
+        cipherstring: &str,
+        entry_key: Option<&str>,
+        org_id: Option<&str>,
+    ) -> anyhow::Result<String>;
+}
+
+#[derive(Default)]
+struct RecordingDecryptor(
+    std::cell::RefCell<Vec<rbw::protocol::DecryptItem>>,
+);
+
+impl EntryDecryptor for RecordingDecryptor {
+    fn decrypt(
+        &self,
+        cipherstring: &str,
+        entry_key: Option<&str>,
+        org_id: Option<&str>,
+    ) -> anyhow::Result<String> {
+        self.0.borrow_mut().push(rbw::protocol::DecryptItem {
+            cipherstring: cipherstring.to_string(),
+            entry_key: entry_key.map(std::string::ToString::to_string),
+            org_id: org_id.map(std::string::ToString::to_string),
+        });
+        Ok(String::new())
+    }
+}
+
+struct ReplayingDecryptor(
+    std::cell::RefCell<std::vec::IntoIter<Result<String, String>>>,
+);
+
+impl EntryDecryptor for ReplayingDecryptor {
+    fn decrypt(
+        &self,
+        _cipherstring: &str,
+        _entry_key: Option<&str>,
+        _org_id: Option<&str>,
+    ) -> anyhow::Result<String> {
+        self.0
+            .borrow_mut()
+            .next()
+            .ok_or_else(|| {
+                anyhow::anyhow!("agent returned too few decryption results")
+            })?
+            .map_err(|e| anyhow::anyhow!("failed to decrypt: {e}"))
+    }
+}
+
+fn record_batch<T>(
+    entries: &[rbw::db::Entry],
+    each: &impl Fn(&rbw::db::Entry, &dyn EntryDecryptor) -> anyhow::Result<T>,
+) -> Vec<rbw::protocol::DecryptItem> {
+    let recorder = RecordingDecryptor::default();
+    for entry in entries {
+        // the recording decryptor never fails, and these functions have no
+        // other failure modes; anything real will surface during replay
+        let _ = each(entry, &recorder);
+    }
+    recorder.0.into_inner()
+}
+
+fn replay_batch<T>(
+    entries: &[rbw::db::Entry],
+    each: &impl Fn(&rbw::db::Entry, &dyn EntryDecryptor) -> anyhow::Result<T>,
+    results: Vec<Result<String, String>>,
+) -> anyhow::Result<Vec<T>> {
+    let replayer =
+        ReplayingDecryptor(std::cell::RefCell::new(results.into_iter()));
+    let decrypted = entries
+        .iter()
+        .map(|entry| each(entry, &replayer))
+        .collect::<anyhow::Result<Vec<T>>>()?;
+    if replayer.0.borrow_mut().next().is_some() {
+        return Err(anyhow::anyhow!(
+            "agent returned too many decryption results"
+        ));
+    }
+    Ok(decrypted)
+}
+
+fn batch_decrypt<T>(
     account: Option<&str>,
+    entries: &[rbw::db::Entry],
+    each: impl Fn(&rbw::db::Entry, &dyn EntryDecryptor) -> anyhow::Result<T>,
+) -> anyhow::Result<Vec<T>> {
+    let items = record_batch(entries, &each);
+    let results = crate::actions::decrypt_many(account, items)?;
+    replay_batch(entries, &each, results)
+}
+
+// decrypt everything `each` needs from a single entry in one round trip
+fn batch_decrypt_entry<T>(
+    account: Option<&str>,
+    entry: &rbw::db::Entry,
+    each: impl Fn(&rbw::db::Entry, &dyn EntryDecryptor) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    batch_decrypt(account, std::slice::from_ref(entry), each)?
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("no decryption result"))
+}
+
+// folder names come from the server rather than from vault entries, and
+// are always encrypted with the user key (folders are local to a vault)
+fn decrypt_folder_names(
+    account: Option<&str>,
+    folders: Vec<(String, String)>,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let (ids, names): (Vec<String>, Vec<String>) =
+        folders.into_iter().unzip();
+    let items: Vec<rbw::protocol::DecryptItem> = names
+        .into_iter()
+        .map(|cipherstring| rbw::protocol::DecryptItem {
+            cipherstring,
+            entry_key: None,
+            org_id: None,
+        })
+        .collect();
+    let names = crate::actions::decrypt_many(account, items)?;
+    ids.into_iter()
+        .zip(names)
+        .map(|(id, name)| {
+            name.map(|name| (id, name))
+                .map_err(|e| anyhow::anyhow!("failed to decrypt: {e}"))
+        })
+        .collect()
+}
+
+fn decrypt_field(
     name: Field,
     field: Option<&str>,
     entry_key: Option<&str>,
     org_id: Option<&str>,
+    decryptor: &dyn EntryDecryptor,
 ) -> Option<String> {
     let field = field
         .as_ref()
-        .map(|field| {
-            crate::actions::decrypt(account, field, entry_key, org_id)
-        })
+        .map(|field| decryptor.decrypt(field, entry_key, org_id))
         .transpose();
     match field {
         Ok(field) => field,
@@ -4329,9 +4425,9 @@ fn decrypt_field(
 }
 
 fn decrypt_list_cipher(
-    account: Option<&str>,
     entry: &rbw::db::Entry,
     fields: &[ListField],
+    decryptor: &dyn EntryDecryptor,
 ) -> anyhow::Result<DecryptedListCipher> {
     let id = entry.id.clone();
     let name = if fields.contains(&ListField::Name) {
@@ -4347,11 +4443,11 @@ fn decrypt_list_cipher(
     let user = if fields.contains(&ListField::User) {
         match &entry.data {
             rbw::db::EntryData::Login { username, .. } => decrypt_field(
-                account,
                 Field::Username,
                 username.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
+                decryptor,
             ),
             _ => None,
         }
@@ -4377,11 +4473,11 @@ fn decrypt_list_cipher(
                 uris.iter()
                     .filter_map(|s| {
                         decrypt_field(
-                            account,
                             Field::Uris,
                             Some(&s.uri),
                             entry.key.as_deref(),
                             entry.org_id.as_deref(),
+                            decryptor,
                         )
                     })
                     .collect(),
@@ -4413,8 +4509,8 @@ fn decrypt_list_cipher(
 }
 
 fn decrypt_search_cipher(
-    account: Option<&str>,
     entry: &rbw::db::Entry,
+    decryptor: &dyn EntryDecryptor,
 ) -> anyhow::Result<DecryptedSearchCipher> {
     let id = entry.id.clone();
     let name = crate::actions::decrypt(
@@ -4425,11 +4521,11 @@ fn decrypt_search_cipher(
     )?;
     let user = match &entry.data {
         rbw::db::EntryData::Login { username, .. } => decrypt_field(
-            account,
             Field::Username,
             username.as_deref(),
             entry.key.as_deref(),
             entry.org_id.as_deref(),
+            decryptor,
         ),
         _ => None,
     };
@@ -4438,7 +4534,7 @@ fn decrypt_search_cipher(
     let folder = entry
         .folder
         .as_ref()
-        .map(|folder| crate::actions::decrypt(account, folder, None, None))
+        .map(|folder| decryptor.decrypt(folder, None, None))
         .transpose()?;
     let notes = entry
         .notes
@@ -4456,11 +4552,11 @@ fn decrypt_search_cipher(
         uris.iter()
             .filter_map(|s| {
                 decrypt_field(
-                    account,
                     Field::Uris,
                     Some(&s.uri),
                     entry.key.as_deref(),
                     entry.org_id.as_deref(),
+                    decryptor,
                 )
                 .map(|uri| (uri, s.match_type))
             })
@@ -4516,15 +4612,15 @@ fn decrypt_search_cipher(
 }
 
 fn decrypt_cipher(
-    account: Option<&str>,
     entry: &rbw::db::Entry,
+    decryptor: &dyn EntryDecryptor,
 ) -> anyhow::Result<DecryptedCipher> {
     // folder name should always be decrypted with the local key because
     // folders are local to a specific user's vault, not the organization
     let folder = entry
         .folder
         .as_ref()
-        .map(|folder| crate::actions::decrypt(account, folder, None, None))
+        .map(|folder| decryptor.decrypt(folder, None, None))
         .transpose();
     let folder = match folder {
         Ok(folder) => folder,
@@ -4610,35 +4706,35 @@ fn decrypt_cipher(
             password_revision_date,
         } => DecryptedData::Login {
             username: decrypt_field(
-                account,
                 Field::Username,
                 username.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
+                decryptor,
             ),
             password: decrypt_field(
-                account,
                 Field::Password,
                 password.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
+                decryptor,
             ),
             totp: decrypt_field(
-                account,
                 Field::Totp,
                 totp.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
+                decryptor,
             ),
             uris: uris
                 .iter()
                 .map(|s| {
                     decrypt_field(
-                        account,
                         Field::Uris,
                         Some(&s.uri),
                         entry.key.as_deref(),
                         entry.org_id.as_deref(),
+                        decryptor,
                     )
                     .map(|uri| DecryptedUri {
                         uri,
@@ -4657,46 +4753,46 @@ fn decrypt_cipher(
             code,
         } => DecryptedData::Card {
             cardholder_name: decrypt_field(
-                account,
                 Field::Cardholder,
                 cardholder_name.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
+                decryptor,
             ),
             number: decrypt_field(
-                account,
                 Field::CardNumber,
                 number.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
+                decryptor,
             ),
             brand: decrypt_field(
-                account,
                 Field::Brand,
                 brand.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
+                decryptor,
             ),
             exp_month: decrypt_field(
-                account,
                 Field::ExpMonth,
                 exp_month.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
+                decryptor,
             ),
             exp_year: decrypt_field(
-                account,
                 Field::ExpYear,
                 exp_year.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
+                decryptor,
             ),
             code: decrypt_field(
-                account,
                 Field::Cvv,
                 code.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
+                decryptor,
             ),
         },
         rbw::db::EntryData::Identity {
@@ -4719,123 +4815,123 @@ fn decrypt_cipher(
             username,
         } => DecryptedData::Identity {
             title: decrypt_field(
-                account,
                 Field::Title,
                 title.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
+                decryptor,
             ),
             first_name: decrypt_field(
-                account,
                 Field::FirstName,
                 first_name.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
+                decryptor,
             ),
             middle_name: decrypt_field(
-                account,
                 Field::MiddleName,
                 middle_name.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
+                decryptor,
             ),
             last_name: decrypt_field(
-                account,
                 Field::LastName,
                 last_name.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
+                decryptor,
             ),
             address1: decrypt_field(
-                account,
                 Field::Address1,
                 address1.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
+                decryptor,
             ),
             address2: decrypt_field(
-                account,
                 Field::Address2,
                 address2.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
+                decryptor,
             ),
             address3: decrypt_field(
-                account,
                 Field::Address3,
                 address3.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
+                decryptor,
             ),
             city: decrypt_field(
-                account,
                 Field::City,
                 city.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
+                decryptor,
             ),
             state: decrypt_field(
-                account,
                 Field::State,
                 state.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
+                decryptor,
             ),
             postal_code: decrypt_field(
-                account,
                 Field::PostalCode,
                 postal_code.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
+                decryptor,
             ),
             country: decrypt_field(
-                account,
                 Field::Country,
                 country.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
+                decryptor,
             ),
             phone: decrypt_field(
-                account,
                 Field::Phone,
                 phone.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
+                decryptor,
             ),
             email: decrypt_field(
-                account,
                 Field::Email,
                 email.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
+                decryptor,
             ),
             ssn: decrypt_field(
-                account,
                 Field::Ssn,
                 ssn.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
+                decryptor,
             ),
             license_number: decrypt_field(
-                account,
                 Field::License,
                 license_number.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
+                decryptor,
             ),
             passport_number: decrypt_field(
-                account,
                 Field::Passport,
                 passport_number.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
+                decryptor,
             ),
             username: decrypt_field(
-                account,
                 Field::Username,
                 username.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
+                decryptor,
             ),
         },
         rbw::db::EntryData::SecureNote => DecryptedData::SecureNote {},
@@ -4845,25 +4941,25 @@ fn decrypt_cipher(
             private_key,
         } => DecryptedData::SshKey {
             public_key: decrypt_field(
-                account,
                 Field::PublicKey,
                 public_key.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
+                decryptor,
             ),
             fingerprint: decrypt_field(
-                account,
                 Field::Fingerprint,
                 fingerprint.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
+                decryptor,
             ),
             private_key: decrypt_field(
-                account,
                 Field::PrivateKey,
                 private_key.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
+                decryptor,
             ),
         },
     };
@@ -4881,7 +4977,7 @@ fn decrypt_cipher(
         fields,
         notes,
         history,
-        attachments: decrypt_attachments(account, entry)?,
+        attachments: decrypt_attachments(entry, decryptor)?,
         revision_date: entry.revision_date.clone(),
     })
 }
@@ -5453,18 +5549,11 @@ pub mod mcp_ops {
             db.access_token = Some(token);
             save_db(&ctx.config, db)?;
         }
-        let mut folders: Vec<FolderInfo> = raw_folders
-            .into_iter()
-            .map(|(id, enc_name)| {
-                let name = crate::actions::decrypt(
-                    ctx.account_ref(),
-                    &enc_name,
-                    None,
-                    None,
-                )?;
-                Ok(FolderInfo { id, name })
-            })
-            .collect::<anyhow::Result<_>>()?;
+        let mut folders: Vec<FolderInfo> =
+            decrypt_folder_names(ctx.account_ref(), raw_folders)?
+                .into_iter()
+                .map(|(id, name)| FolderInfo { id, name })
+                .collect();
         folders.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         Ok(folders)
     }
@@ -5577,6 +5666,88 @@ pub mod mcp_ops {
         anyhow::bail!("invalid URL filter '{raw}'")
     }
 
+    // what a query-less search shows for an entry; the name error is kept
+    // so that only entries surviving the filters can fail the search
+    struct SummaryFields {
+        name: anyhow::Result<String>,
+        username: Option<String>,
+        folder: Option<String>,
+        uris: Vec<(String, Option<rbw::api::UriMatchType>)>,
+    }
+
+    fn decrypt_summary_fields(
+        entry: &rbw::db::Entry,
+        decryptor: &dyn EntryDecryptor,
+    ) -> anyhow::Result<SummaryFields> {
+        // folder name should always be decrypted with the local key
+        // because folders are local to a specific user's vault
+        let folder = entry
+            .folder
+            .as_ref()
+            .map(|f| decryptor.decrypt(f, None, None))
+            .transpose()?;
+        let name = decryptor.decrypt(
+            &entry.name,
+            entry.key.as_deref(),
+            entry.org_id.as_deref(),
+        );
+        let (username, uris) = match &entry.data {
+            rbw::db::EntryData::Login { username, uris, .. } => (
+                decrypt_field(
+                    Field::Username,
+                    username.as_deref(),
+                    entry.key.as_deref(),
+                    entry.org_id.as_deref(),
+                    decryptor,
+                ),
+                uris.iter()
+                    .filter_map(|s| {
+                        decrypt_field(
+                            Field::Uris,
+                            Some(&s.uri),
+                            entry.key.as_deref(),
+                            entry.org_id.as_deref(),
+                            decryptor,
+                        )
+                        .map(|uri| (uri, s.match_type))
+                    })
+                    .collect(),
+            ),
+            _ => (None, Vec::new()),
+        };
+        Ok(SummaryFields {
+            name,
+            username,
+            folder,
+            uris,
+        })
+    }
+
+    fn entry_summary(
+        entry: &rbw::db::Entry,
+        name: String,
+        username: Option<String>,
+        folder: Option<String>,
+        uris: Vec<(String, Option<rbw::api::UriMatchType>)>,
+    ) -> EntrySummary {
+        EntrySummary {
+            id: entry.id.clone(),
+            entry_type: EntryKind::from_entry_data(&entry.data)
+                .as_str()
+                .to_string(),
+            name,
+            username,
+            folder,
+            uris: uris.into_iter().map(|(uri, _)| uri).collect(),
+            has_totp: matches!(
+                &entry.data,
+                rbw::db::EntryData::Login { totp: Some(_), .. }
+            ),
+            attachment_count: entry.attachments.len(),
+            reprompt: entry.master_password_reprompt(),
+        }
+    }
+
     pub fn search(
         account: Option<&str>,
         query: Option<&str>,
@@ -5619,111 +5790,43 @@ pub mod mcp_ops {
                 {
                     continue;
                 }
-                if let Some(ref target_url) = parsed_url
-                    && decrypted.uris.iter().all(|(uri, match_type)| {
-                        !matches_url(uri, *match_type, target_url)
-                    })
-                {
-                    continue;
-                }
-                if !decrypted.search_match(q, None) {
-                    continue;
-                }
-                summaries.push(EntrySummary {
-                    id: decrypted.id,
-                    entry_type: kind.as_str().to_string(),
-                    name: decrypted.name,
-                    username: decrypted.user,
-                    folder: decrypted.folder,
-                    uris: decrypted
-                        .uris
-                        .into_iter()
-                        .map(|(u, _)| u)
-                        .collect(),
-                    has_totp,
-                    attachment_count,
-                    reprompt,
-                });
-            } else {
-                let decrypted_folder = entry
-                    .folder
-                    .as_ref()
-                    .map(|f| {
-                        crate::actions::decrypt(
-                            ctx.account_ref(),
-                            f,
-                            None,
-                            None,
-                        )
-                    })
-                    .transpose()?;
-                if let Some(want_folder) = folder
-                    && !decrypted_folder
-                        .as_deref()
-                        .is_some_and(|f| f.eq_ignore_ascii_case(want_folder))
-                {
-                    continue;
-                }
-                let uris_with_match: Vec<(
-                    String,
-                    Option<rbw::api::UriMatchType>,
-                )> = if let rbw::db::EntryData::Login { uris, .. } =
-                    &entry.data
-                {
-                    uris.iter()
-                        .filter_map(|s| {
-                            decrypt_field(
-                                ctx.account_ref(),
-                                Field::Uris,
-                                Some(&s.uri),
-                                entry.key.as_deref(),
-                                entry.org_id.as_deref(),
-                            )
-                            .map(|uri| (uri, s.match_type))
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                if let Some(ref target_url) = parsed_url
-                    && uris_with_match.iter().all(|(uri, match_type)| {
-                        !matches_url(uri, *match_type, target_url)
-                    })
-                {
-                    continue;
-                }
-                let name = crate::actions::decrypt(
-                    ctx.account_ref(),
-                    &entry.name,
-                    entry.key.as_deref(),
-                    entry.org_id.as_deref(),
-                )?;
-                let username = match &entry.data {
-                    rbw::db::EntryData::Login { username, .. } => {
-                        decrypt_field(
-                            ctx.account_ref(),
-                            Field::Username,
-                            username.as_deref(),
-                            entry.key.as_deref(),
-                            entry.org_id.as_deref(),
-                        )
-                    }
-                    _ => None,
-                };
-                summaries.push(EntrySummary {
-                    id: entry.id.clone(),
-                    entry_type: kind.as_str().to_string(),
+                summaries.push(entry_summary(
+                    entry,
+                    decrypted.name,
+                    decrypted.user,
+                    decrypted.folder,
+                    decrypted.uris,
+                ));
+            }
+        } else {
+            let decrypted =
+                batch_decrypt(ctx.account_ref(), &db.entries, |entry, d| {
+                    kind_matches(entry)
+                        .then(|| decrypt_summary_fields(entry, d))
+                        .transpose()
+                })?;
+            for (entry, decrypted) in db.entries.iter().zip(decrypted) {
+                let Some(SummaryFields {
                     name,
                     username,
-                    folder: decrypted_folder,
-                    uris: uris_with_match
-                        .into_iter()
-                        .map(|(u, _)| u)
-                        .collect(),
-                    has_totp,
-                    attachment_count,
-                    reprompt,
-                });
+                    folder: entry_folder,
+                    uris,
+                }) = decrypted
+                else {
+                    continue;
+                };
+                if !passes_filters(entry_folder.as_deref(), &uris) {
+                    continue;
+                }
+                // a name that fails to decrypt only matters for entries
+                // that are actually returned
+                summaries.push(entry_summary(
+                    entry,
+                    name?,
+                    username,
+                    entry_folder,
+                    uris,
+                ));
             }
         }
 
@@ -5749,8 +5852,8 @@ pub mod mcp_ops {
     }
 
     fn available_fields_from_raw_entry(
-        account: Option<&str>,
         entry: &rbw::db::Entry,
+        decryptor: &dyn EntryDecryptor,
     ) -> anyhow::Result<Vec<String>> {
         let mut fields = Vec::new();
         match &entry.data {
@@ -5883,8 +5986,7 @@ pub mod mcp_ops {
         }
         for custom in &entry.fields {
             if let Some(enc_name) = &custom.name {
-                let name = crate::actions::decrypt(
-                    account,
+                let name = decryptor.decrypt(
                     enc_name,
                     entry.key.as_deref(),
                     entry.org_id.as_deref(),
@@ -5919,8 +6021,14 @@ pub mod mcp_ops {
         )
         .with_context(|| format!("couldn't find entry for '{desc}'"))?;
 
-        let name = crate::actions::decrypt(
-            ctx.account_ref(),
+        batch_decrypt_entry(ctx.account_ref(), &entry, entry_detail_summary)
+    }
+
+    fn entry_detail_summary(
+        entry: &rbw::db::Entry,
+        decryptor: &dyn EntryDecryptor,
+    ) -> anyhow::Result<EntryDetailSummary> {
+        let name = decryptor.decrypt(
             &entry.name,
             entry.key.as_deref(),
             entry.org_id.as_deref(),
@@ -5928,9 +6036,7 @@ pub mod mcp_ops {
         let folder = entry
             .folder
             .as_ref()
-            .map(|f| {
-                crate::actions::decrypt(ctx.account_ref(), f, None, None)
-            })
+            .map(|f| decryptor.decrypt(f, None, None))
             .transpose()?;
         let (entry_username, uris, has_totp) = match &entry.data {
             rbw::db::EntryData::Login {
@@ -5940,21 +6046,21 @@ pub mod mcp_ops {
                 ..
             } => {
                 let u = decrypt_field(
-                    ctx.account_ref(),
                     Field::Username,
                     username.as_deref(),
                     entry.key.as_deref(),
                     entry.org_id.as_deref(),
+                    decryptor,
                 );
                 let decrypted_uris = uris
                     .iter()
                     .filter_map(|s| {
                         decrypt_field(
-                            ctx.account_ref(),
                             Field::Uris,
                             Some(&s.uri),
                             entry.key.as_deref(),
                             entry.org_id.as_deref(),
+                            decryptor,
                         )
                     })
                     .collect();
@@ -5986,7 +6092,7 @@ pub mod mcp_ops {
             has_notes: entry.notes.is_some(),
             reprompt: entry.master_password_reprompt(),
             history_count: entry.history.len(),
-            revision_date: entry.revision_date,
+            revision_date: entry.revision_date.clone(),
             available_fields,
             attachments,
         })
@@ -8642,6 +8748,122 @@ mod test {
         b: &(rbw::db::Entry, DecryptedSearchCipher),
     ) -> bool {
         a.0 == b.0 && a.1 == b.1
+    }
+
+    #[test]
+    fn test_batch_decrypt_record_replay() {
+        // the recording pass and the replay pass must request exactly the
+        // same decryptions in the same order; a replay with exactly as
+        // many results as were recorded consumes all of them, and extra
+        // results are an error
+        fn check<T>(
+            entries: &[rbw::db::Entry],
+            each: impl Fn(
+                &rbw::db::Entry,
+                &dyn EntryDecryptor,
+            ) -> anyhow::Result<T>,
+        ) -> Vec<rbw::protocol::DecryptItem> {
+            let items = record_batch(entries, &each);
+            assert!(!items.is_empty(), "recording pass requested nothing");
+            let results = vec![Ok(String::new()); items.len()];
+            replay_batch(entries, &each, results)
+                .expect("replay must consume exactly the recorded items");
+            let results = vec![Ok(String::new()); items.len() + 1];
+            assert!(
+                replay_batch(entries, &each, results).is_err(),
+                "leftover results must be rejected"
+            );
+            items
+        }
+
+        // an entry exercising every decryption site: login with username,
+        // password, totp, uris, custom fields (text and hidden), notes,
+        // history, attachments, folder, and an individual entry key
+        let entry = rbw::db::Entry {
+            id: uuid::Uuid::new_v4().to_string(),
+            org_id: Some("org".to_string()),
+            folder: Some("encrypted folder".to_string()),
+            folder_id: None,
+            name: "encrypted name".to_string(),
+            data: rbw::db::EntryData::Login {
+                username: Some("encrypted username".to_string()),
+                password: Some("encrypted password".to_string()),
+                totp: Some("encrypted totp".to_string()),
+                uris: vec![
+                    rbw::db::Uri {
+                        uri: "encrypted uri 1".to_string(),
+                        match_type: None,
+                    },
+                    rbw::db::Uri {
+                        uri: "encrypted uri 2".to_string(),
+                        match_type: None,
+                    },
+                ],
+                password_revision_date: None,
+            },
+            fields: vec![
+                rbw::db::Field {
+                    ty: Some(rbw::api::FieldType::Text),
+                    name: Some("encrypted field name".to_string()),
+                    value: Some("encrypted field value".to_string()),
+                    linked_id: None,
+                },
+                rbw::db::Field {
+                    ty: Some(rbw::api::FieldType::Hidden),
+                    name: Some("encrypted hidden name".to_string()),
+                    value: Some("encrypted hidden value".to_string()),
+                    linked_id: None,
+                },
+            ],
+            notes: Some("encrypted notes".to_string()),
+            history: vec![rbw::db::HistoryEntry {
+                last_used_date: "2020-01-01".to_string(),
+                password: "encrypted old password".to_string(),
+            }],
+            key: Some("entry key".to_string()),
+            attachments: vec![rbw::attachment::Attachment {
+                id: "attachment".to_string(),
+                url: String::new(),
+                file_name: "encrypted file name".to_string(),
+                key: None,
+                size: None,
+            }],
+            revision_date: None,
+            master_password_reprompt: rbw::api::CipherRepromptType::None,
+        };
+        let entries = vec![entry.clone(), entry];
+
+        let search_items = check(&entries, decrypt_search_cipher);
+        // search must never ask for hidden field values (they could
+        // trigger master password reprompt)
+        assert!(
+            !search_items
+                .iter()
+                .any(|item| item.cipherstring == "encrypted hidden value")
+        );
+
+        let full_items = check(&entries, decrypt_cipher);
+        assert!(
+            full_items
+                .iter()
+                .any(|item| item.cipherstring == "encrypted file name")
+        );
+        check(&entries, |entry, decryptor| {
+            decrypt_list_cipher(entry, &ListField::all(), decryptor)
+        });
+    }
+
+    #[test]
+    fn test_batch_decrypt_without_items_skips_agent() {
+        // an empty vault, or one where every entry is filtered out by
+        // structure, must not need a running agent
+        let (entry, _) = make_entry("name", None, None, &[]);
+        let empty = batch_decrypt(None, &[], decrypt_search_cipher)
+            .expect("empty vault decrypts nothing");
+        assert_eq!(empty, Vec::<DecryptedSearchCipher>::new());
+        let skipped = batch_decrypt(None, &[entry], |_, _| Ok(None::<()>))
+            .expect("filtered-out entries decrypt nothing");
+        assert_eq!(skipped, vec![None]);
     }
 
     fn make_entry(

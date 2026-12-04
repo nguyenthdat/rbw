@@ -223,6 +223,10 @@ pub enum Action {
         entry_key: Option<String>,
         org_id: Option<String>,
     },
+    // decrypt a batch with one round trip; failures are reported per item
+    DecryptMany {
+        items: Vec<DecryptItem>,
+    },
     Encrypt {
         plaintext: String,
         org_id: Option<String>,
@@ -232,6 +236,13 @@ pub enum Action {
     },
     Quit,
     Version,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
+pub struct DecryptItem {
+    pub cipherstring: String,
+    pub entry_key: Option<String>,
+    pub org_id: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
@@ -246,6 +257,9 @@ pub enum Response {
     },
     Decrypt {
         plaintext: String,
+    },
+    DecryptMany {
+        plaintexts: Vec<Result<String, String>>,
     },
     DownloadAttachment {
         data: String,

@@ -272,6 +272,16 @@ async fn handle_request(
                 .await?,
             )
         }
+        rbw::protocol::Action::DecryptMany { items } => Some(
+            crate::actions::decrypt_many(
+                sock,
+                state.clone(),
+                account.as_deref(),
+                &environment,
+                items,
+            )
+            .await?,
+        ),
         rbw::protocol::Action::Encrypt { plaintext, org_id } => Some(
             crate::actions::encrypt(
                 sock,
